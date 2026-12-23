@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+# Credentials and local config
+.env
+.env.*
+!.env.example
+.pgpass
+pgpass.conf
+*.pem
+*.key
+*.p12
+.aws/
+# Local diagnostic output: may contain database metadata
+*.jsonl
+*.json
+!rule-catalog.json
+*.html
+*.csv
+*.log
+*.txt
+*.zip
+*.dump
+*.bak
+reports/
+output/
+snapshots/
