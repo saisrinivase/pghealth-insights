@@ -19,6 +19,7 @@ pgpass.conf
 *.json
 !rule-catalog.json
 *.html
+!pg-log-analyzer.html
 *.csv
 *.log
 *.txt

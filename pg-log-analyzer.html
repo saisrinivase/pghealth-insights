@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>pgHealth Insights | PostgreSQL Log Analyzer</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#172538;font:15px/1.5 system-ui,sans-serif}main{max-width:1150px;padding:32px 20px 60px;margin:auto}header{display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap}h1{margin:0;font-size:30px;letter-spacing:-.8px}h1 span{color:#087e82}h2{margin:0 0 12px;font-size:19px}p{margin:8px 0}.muted,small{color:#5c6f83}.panel{background:white;border:1px solid #dce4ed;border-radius:13px;padding:20px;margin-top:16px}.input{border:2px dashed #96b8c3;border-radius:12px;background:#f8fbfc;padding:22px}.buttons{display:flex;gap:10px;flex-wrap:wrap;margin-top:15px}input[type=file]{max-width:100%}button{border:1px solid #b5c4d1;border-radius:8px;background:white;color:#1e3a4a;font:inherit;font-weight:600;padding:9px 15px;cursor:pointer}button.primary{background:#087e82;color:white;border-color:#087e82}button:disabled{opacity:.55;cursor:not-allowed}.status{padding:15px 17px;border-left:5px solid #64748b;background:#edf2f7;border-radius:8px}.critical{border-color:#ba1a31;background:#fce9ea;color:#8d1a2b}.high{border-color:#c07414;background:#fdf1dc;color:#83490d}.review{border-color:#b08825;background:#fff8de;color:#76570e}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-top:16px}.metric{padding:14px;border:1px solid #dce4ed;border-radius:9px;background:#fff}.metric b{display:block;font-size:24px}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;border-bottom:1px solid #e0e7ef;padding:10px}th{background:#f5f8fb;color:#53677a}td{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#edf3f9;padding:10px;border-radius:7px;max-height:260px;overflow:auto;font-size:13px}label{display:block;margin-top:9px}.error{color:#9e2538}ul{padding-left:22px}summary{cursor:pointer}@media(max-width:600px){main{padding:18px 12px}h1{font-size:25px}.panel{padding:15px}}
+</style></head>
+<body><main>
+<header><div><h1>pgHealth <span>Insights</span></h1><p class="muted">PostgreSQL log analyzer · reader incident investigation</p></div><small>Offline technical preview</small></header>
+<section class="panel"><h2>Analyze PostgreSQL logs</h2>
+<p>Select plain-text log files from <strong>one database instance only</strong>, including the period before and after the incident. No AWS credentials or database connection are required.</p>
+<div class="input"><input id="files" aria-label="PostgreSQL log files" type="file" multiple accept=".log,.txt,.out,text/plain">
+<label><input type="checkbox" id="same"> I confirm the selected files belong to the same instance.</label>
+<label><input type="checkbox" id="showSQL"> Show explicitly logged SQL locally (may contain sensitive values).</label>
+<div class="buttons"><button id="analyze" class="primary">Analyze selected logs</button><button id="demo">Try synthetic example</button><button id="clear">Clear</button></div></div>
+<p class="muted">Files are processed in browser memory only, never transmitted. No persistence or telemetry. Limit: 50 MiB total, uncompressed text. For compressed files, decompress locally first. Supports common Aurora and PostgreSQL UTC/offset timestamp and bracketed PID formats.</p><p id="message" role="status"></p>
+</section>
+<div id="results" hidden>
+<section class="panel"><h2>Incident assessment</h2><div id="status" class="status"></div><div id="metrics" class="metrics"></div><p id="coverage" class="muted"></p><button id="export">Download redacted JSON report</button></section>
+<section class="panel"><h2>Incident timeline</h2><div class="scroll"><table><thead><tr><th>UTC time</th><th>Event</th><th>Affected PID</th><th>Evidence</th></tr></thead><tbody id="timeline"></tbody></table></div></section>
+<section class="panel"><h2>Query and allocation evidence</h2><p class="muted">Only statements directly associated with the same log event are shown. No guess is made from unrelated nearby statements.</p><div class="scroll"><table><thead><tr><th>UTC time</th><th>PID / Query ID</th><th>Logged allocation request</th><th>Statement evidence</th></tr></thead><tbody id="queries"></tbody></table></div></section>
+<section class="panel"><h2>What to investigate next</h2><ul id="next"></ul></section>
+</div>
+</main>
+<script id="parser">
+"use strict";
+const TIME=/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)[ ]*(UTC|GMT|Z|[+-]\d{2}:?\d{2})(?=[:\s]|$)/i;
+const SEVERITY=/\b(LOG|ERROR|FATAL|PANIC|WARNING|INFO|NOTICE|DEBUG[1-5]?|DETAIL|HINT|STATEMENT|CONTEXT|QUERY):\s*/i;
+const RECOVERY=/^(?:all server processes terminated; reinitializing|terminating any other active server processes|database system was interrupted\b|database system was not properly shut down\b|database system is ready to accept (?:read-only )?connections\b)/i;
+const OOM=/^(?:out of memory\b|could not allocate memory\b|cannot allocate memory\b|memory allocation failed\b)/i;
+const KILL=/^(?:server|background worker|parallel worker) process \(PID (\d+)\) was terminated by signal 9\b/i;
+const ALLOCATION=/failed on request of size\s+(\d+)\s*(?:bytes?)?\s+in memory context\b/i;
+const MAX_SQL=16384;
+function timeValue(m){
+  let zone=m[3].toUpperCase(); if(["UTC","GMT","Z"].includes(zone))zone="Z"; else if(zone.length===5)zone=zone.slice(0,3)+":"+zone.slice(3);
+  return Date.parse(m[1]+"T"+m[2]+zone);
+}
+function parseLine(line,seq){
+  const t=TIME.exec(line); if(!t)return null;
+  const ms=timeValue(t); if(!Number.isFinite(ms))return null;
+  const rest=line.slice(t[0].length),sev=SEVERITY.exec(rest); if(!sev)return null;
+  const prefix=rest.slice(0,sev.index);
+  const pids=[...prefix.matchAll(/\[(\d+)\]/g)];
+  const pid=pids.length?pids[pids.length-1][1]:null;
+  const qid=/\b(?:query_id|queryid)\s*[:=]\s*(-?\d+)\b/i.exec(prefix);
+  let body=rest.slice(sev.index+sev[0].length),state=null;
+  const code=/^([0-9A-Z]{5}):\s*/.exec(body);if(code){state=code[1];body=body.slice(code[0].length);}
+  return {ms,seq,pid,qid:qid&&qid[1]!=="0"?qid[1]:null,severity:sev[1].toUpperCase(),state,body};
+}
+function classify(row){
+  if(["ERROR","FATAL","PANIC"].includes(row.severity)&&(row.state==="53200"||OOM.test(row.body)))return {kind:"OOM allocation error",affected:row.pid};
+  const kill=row.severity==="LOG"&&KILL.exec(row.body);if(kill)return {kind:"SIGKILL",affected:kill[1]};
+  if(row.severity==="LOG"&&RECOVERY.test(row.body))return {kind:"Restart / recovery",affected:null};
+  return null;
+}
+function analyzeTexts(texts){
+  let rows=[],lines=0,seq=0,unparsed=0;
+  for(const source of texts){
+    let previous=null;
+    for(const line of source.split(/\r?\n/)){
+      if(!line.trim())continue;lines++;
+      const row=parseLine(line,seq++);
+      if(row){rows.push(row);previous=row;}
+      else if(previous&&/^\s+\S/.test(line)&&
+        (previous.severity==="STATEMENT"||(previous.severity==="DETAIL"&&/^failed process was running:/i.test(previous.body)))){
+        previous.body=(previous.body+"\n"+line).slice(0,MAX_SQL);
+      }else{unparsed++;previous=null;}
+    }
+  }
+  rows.sort((a,b)=>a.ms-b.ms||a.seq-b.seq);
+  const recent=new Map(),events=[];
+  for(const row of rows){
+    const item=classify(row);
+    if(item){
+      const e={time:new Date(row.ms).toISOString(),ms:row.ms,event:item.kind,pid:item.affected,queryId:row.qid,bytes:null,sql:null,statementSource:null};
+      if(item.kind!=="OOM allocation error")e.queryId=null;
+      events.push(e);if(row.pid)recent.set(row.pid,e);continue;
+    }
+    if(["DETAIL","STATEMENT","HINT","CONTEXT","QUERY"].includes(row.severity)){
+      // The last primary record must be that incident, same reporting PID, <= 5s.
+      const e=row.pid?recent.get(row.pid):null;
+      if(!e||row.ms<e.ms||row.ms-e.ms>5000)continue;
+      if(e.event==="OOM allocation error"){
+        if(row.severity==="DETAIL"){
+          const a=ALLOCATION.exec(row.body);if(a)e.bytes=a[1];
+        }
+        if(row.severity==="STATEMENT"&&!e.sql){e.sql=row.body.slice(0,MAX_SQL);e.statementSource="Same-PID STATEMENT after OOM";if(!e.queryId)e.queryId=row.qid;}
+      }
+      if(e.event==="SIGKILL"&&row.severity==="DETAIL"){
+        const f=/^failed process was running:\s*([\s\S]+)/i.exec(row.body);
+        if(f&&!e.sql){e.sql=f[1].slice(0,MAX_SQL);e.statementSource="Postmaster DETAIL explicitly naming failed process";}
+      }
+    }else if(row.pid){recent.delete(row.pid);}
+  }
+  const oom=events.filter(e=>e.event==="OOM allocation error");
+  const killed=events.filter(e=>e.event==="SIGKILL");
+  const recovery=events.filter(e=>e.event==="Restart / recovery");
+  const correlations=oom.filter(o=>recovery.some(r=>r.ms>=o.ms&&r.ms-o.ms<=300000)).length;
+  let severity="UNKNOWN",finding="No recognized incident evidence. This does not establish database health.";
+  if(correlations){severity="CRITICAL";finding="OOM allocation errors and recovery markers correlate within five minutes. Restart cause is not independently proven.";}
+  else if(oom.length){severity="HIGH";finding="PostgreSQL memory allocation error detected. No correlated recovery marker found.";}
+  else if(killed.length){severity="HIGH";finding="SIGKILL detected. The kill alone does not establish OOM.";}
+  else if(recovery.length){severity="REVIEW";finding="Startup or recovery marker detected. Restart cause is unknown.";}
+  return {severity,finding,coverage:{files:texts.length,nonblankLines:lines,parsedRecords:rows.length,unparsedLines:unparsed,
+    firstUTC:rows.length?new Date(rows[0].ms).toISOString():null,lastUTC:rows.length?new Date(rows[rows.length-1].ms).toISOString():null},
+    counts:{oom:oom.length,killed:killed.length,recovery:recovery.length,statements:events.filter(e=>e.sql).length},
+    events:events.map(({ms,...e})=>e)};
+}
+function redact(report){
+  return {...report,events:report.events.map(({sql,...e})=>({...e,statementAvailable:Boolean(sql)}))};
+}
+</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let current=null, simulated=false;
+const SAMPLE=[
+"2026-01-15 14:03:11.004 UTC:demo:demo@demo:[8172]:LOG: duration: 15000 ms",
+"2026-01-15 14:04:57.111 UTC:demo:demo@demo:[4182]:ERROR: 53200: out of memory",
+"2026-01-15 14:04:57.111 UTC:demo:demo@demo:[4182]:DETAIL: Failed on request of size 67108864 in memory context \"HashBatchContext\".",
+"2026-01-15 14:04:57.111 UTC:demo:demo@demo:[4182]:STATEMENT: SELECT category, count(*) FROM demo_events GROUP BY category",
+"2026-01-15 14:05:05.000 UTC:demo:demo@demo:[100]:LOG: server process (PID 4182) was terminated by signal 9: Killed",
+"2026-01-15 14:05:05.001 UTC:demo:demo@demo:[100]:DETAIL: Failed process was running: SELECT category, count(*) FROM demo_events GROUP BY category",
+"2026-01-15 14:05:06.000 UTC:demo:demo@demo:[100]:LOG: all server processes terminated; reinitializing",
+"2026-01-15 14:05:36.000 UTC:demo:demo@demo:[100]:LOG: database system is ready to accept read-only connections"
+].join("\n");
+function el(tag,text){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;}
+function row(target,values){const tr=el("tr");for(const v of values){const td=el("td");if(v instanceof Node)td.append(v);else td.textContent=String(v??"—");tr.append(td);}target.append(tr);}
+function show(r){
+  current=r;$("results").hidden=false;
+  $("status").className="status "+r.severity.toLowerCase();
+  $("status").textContent=(simulated?"SIMULATED EXAMPLE | ":"")+r.severity+" — "+r.finding;
+  $("metrics").replaceChildren();
+  for(const [label,n] of [["OOM errors",r.counts.oom],["SIGKILL events",r.counts.killed],["Recovery markers",r.counts.recovery],["Linked statement records",r.counts.statements]]){
+    const d=el("div");d.className="metric";d.append(el("small",label),el("b",n));$("metrics").append(d);
+  }
+  $("coverage").textContent="Coverage: "+r.coverage.parsedRecords+" parsed records; "+r.coverage.unparsedLines+" unparsed lines; "+(r.coverage.firstUTC??"No parsed start")+" to "+(r.coverage.lastUTC??"No parsed end")+". Counts are log markers, not distinct incidents.";
+  $("timeline").replaceChildren();$("queries").replaceChildren();$("next").replaceChildren();
+  for(const e of r.events.slice(0,5000)){
+    row($("timeline"),[e.time,e.event,e.pid,e.statementSource??"No linked statement"]);
+    if(e.event!=="Restart / recovery"){
+      const evidence=el("div",e.statementSource??"Statement not present in associated log record");
+      if(e.sql&&$("showSQL").checked)evidence.append(el("pre",e.sql));
+      const q=e.bytes!==null?e.bytes+" bytes (requested; not measured usage)":"Not recorded";
+      row($("queries"),[e.time,(e.pid??"Unknown")+" / "+(e.queryId??"Not logged"),q,evidence]);
+    }
+  }
+  if(!r.events.length)row($("timeline"),["—","No recognized evidence","—","Review coverage and log format"]);
+  if(!r.events.some(e=>e.event!=="Restart / recovery"))row($("queries"),["—","—","—","No OOM or SIGKILL evidence"]);
+  const recommendations=[
+    "Verify the affected reader and log coverage; include rotated logs before and after the incident.",
+    "A failed allocation size is a requested allocation, not total backend or query memory.",
+    "Where a linked SQL statement exists, inspect its existing execution plan for sort/hash operations, parallelism and concurrency. Avoid running EXPLAIN ANALYZE on production during an incident.",
+    "Where the statement is missing, the log alone cannot identify it. Correlate with approved workload history, prior query samples, or AWS Support evidence.",
+    "A brief SIGKILL or restart without an OOM error is not proof of OOM; verify the AWS event and logs."
+  ];
+  if(r.coverage.unparsedLines)recommendations.push("Some lines were not parsed. Check timestamp timezone, log format and multiline coverage.");
+  if(r.events.length>5000)recommendations.push("The visible tables are capped at 5,000 markers; the redacted JSON contains all parsed markers.");
+  for(const x of recommendations)$("next").append(el("li",x));
+}
+$("analyze").onclick=async()=>{
+ const files=[...$("files").files]; if(!files.length||!$("same").checked){$("message").textContent="Select logs from one instance and confirm the instance checkbox.";return;}
+ if(files.reduce((s,f)=>s+f.size,0)>50*1024*1024){$("message").textContent="Selected files exceed 50 MiB. Use a shorter incident window.";return;}
+ $("analyze").disabled=true;$("message").textContent="Reading and analyzing local files…";$("results").hidden=true;current=null;
+ try{
+   const texts=await Promise.all(files.map(f=>f.text()));
+   if(texts.some(t=>t.includes("\u0000")))throw new Error("Expected plain-text logs; decompress or convert locally first.");
+   simulated=false;show(analyzeTexts(texts));$("message").textContent="Analysis complete. Files were not uploaded.";
+ }catch(e){$("message").textContent="Analysis failed. Check plain-text format and file size.";}
+ finally{$("analyze").disabled=false;}
+};
+$("demo").onclick=()=>{simulated=true;show(analyzeTexts([SAMPLE]));$("message").textContent="Showing fictional logs, not your production system."};
+$("clear").onclick=()=>{current=null;simulated=false;$("files").value="";$("same").checked=false;$("showSQL").checked=false;$("results").hidden=true;for(const id of ["timeline","queries","metrics","next","status","coverage"])$(id).replaceChildren();$("message").textContent="Cleared local analysis.";};
+$("showSQL").onchange=()=>{if(current)show(current);};
+$("export").onclick=()=>{if(!current)return;const body=JSON.stringify({...redact(current),mode:simulated?"DEMO":"LOCAL_LOGS"},null,2);const url=URL.createObjectURL(new Blob([body],{type:"application/json"}));const a=el("a");a.href=url;a.download="pghealth-log-analysis-redacted.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+</script></body></html>

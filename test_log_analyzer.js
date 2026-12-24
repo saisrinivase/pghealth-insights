@@ -1,0 +1,22 @@
+const fs=require('node:fs'), vm=require('node:vm'), assert=require('node:assert/strict');
+const html=fs.readFileSync(__dirname+'/pg-log-analyzer.html','utf8');
+const source=html.match(/<script id="parser">([\s\S]*?)<\/script>/)[1];
+const ctx=vm.createContext({});vm.runInContext(source,ctx);
+const {analyzeTexts,redact}=ctx;
+const line=(t,pid,level,body)=>`2026-01-15 14:00:${t} UTC:demo:demo@demo:[${pid}]:${level}: ${body}`;
+function run(...lines){return analyzeTexts([lines.join('\n')]);}
+let r=run(line('01.000',12,'ERROR','53200: out of memory'),line('01.001',12,'DETAIL','Failed on request of size 67108864 in memory context "Sort".'),line('01.002',12,'STATEMENT','SELECT secret FROM demo'),line('02.000',100,'LOG','all server processes terminated; reinitializing'));
+assert.equal(r.severity,'CRITICAL');assert.equal(r.events[0].pid,'12');assert.equal(r.events[0].bytes,'67108864');assert.equal(r.events[0].sql,'SELECT secret FROM demo');assert(!JSON.stringify(redact(r)).includes('secret'));
+r=run(line('01.000',100,'LOG','server process (PID 12) was terminated by signal 9: Killed'),line('01.001',100,'DETAIL','Failed process was running: SELECT demo'));
+assert.equal(r.severity,'HIGH');assert.equal(r.events[0].pid,'12');assert.equal(r.events[0].sql,'SELECT demo');
+r=run(line('01.000',12,'ERROR','out of memory'),line('01.001',13,'STATEMENT','SELECT unrelated'),line('01.002',12,'LOG','duration: 4 ms'),line('01.003',12,'STATEMENT','SELECT later'));
+assert.equal(r.events[0].sql,null);
+r=run(line('01.000',12,'STATEMENT',"SELECT 'ERROR: out of memory'"));assert.equal(r.severity,'UNKNOWN');
+r=run(line('01.000',12,'ERROR','out of memory'),line('09.000',12,'STATEMENT','SELECT too late'));assert.equal(r.events[0].sql,null);
+r=run('2026-01-15 14:00:01.000 UTC [12] ERROR: out of memory');assert.equal(r.events[0].pid,'12');
+r=run('2026-01-15 14:00:01.000 +0200 [12] query_id=-9223372036854775807 ERROR: out of memory');assert.equal(r.events[0].queryId,'-9223372036854775807');assert.equal(r.events[0].time,'2026-01-15T12:00:01.000Z');
+r=run(line('01.000',12,'ERROR','out of memory'),line('01.001',12,'STATEMENT','SELECT demo\n  FROM demo_table'));assert(r.events[0].sql.includes('FROM demo_table'));
+r=run('unknown format');assert.equal(r.severity,'UNKNOWN');assert.equal(r.coverage.unparsedLines,1);
+r=run(line('02.000',100,'LOG','database system is ready to accept read-only connections'));assert.equal(r.severity,'REVIEW');
+r=analyzeTexts([line('02.000',100,'LOG','all server processes terminated; reinitializing'),line('01.000',12,'ERROR','out of memory')]);assert.equal(r.severity,'CRITICAL');
+console.log('11 synthetic parser checks passed');
